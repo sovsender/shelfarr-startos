@@ -1,0 +1,658 @@
+diff --git a/app/controllers/admin/manual_imports_controller.rb b/app/controllers/admin/manual_imports_controller.rb
+new file mode 100644
+index 00000000..8b9619d5
+--- /dev/null
++++ b/app/controllers/admin/manual_imports_controller.rb
+@@ -0,0 +1,80 @@
++# frozen_string_literal: true
++
++module Admin
++  class ManualImportsController < BaseController
++    MATCH_PAGE_SIZE = 20
++
++    def index
++      @import_mode = SettingsService.get(:completed_download_import_mode, default: "copy")
++      @roots = ManualImportService.roots
++      @root = params[:root].present? ? @roots.find { |root| root.id == params[:root] } : @roots.first
++      return if @root.nil?
++
++      @listing = ManualImportService.list(@root, params[:path])
++    rescue ManualImportService::Error => error
++      flash.now[:alert] = error.message
++      @listing = nil
++    end
++
++    def new
++      @import_mode = SettingsService.get(:completed_download_import_mode, default: "copy")
++      @root = ManualImportService.find_root!(params[:root])
++      @entry = ManualImportService.entry(@root, params[:path])
++      unless @entry.importable
++        redirect_to admin_manual_imports_path(root: @root.id), alert: "That path cannot be imported."
++        return
++      end
++
++      parent = File.dirname(@entry.relative_path)
++      @parent_path = parent == "." ? nil : parent
++      prepare_match
++    rescue ManualImportService::Error => error
++      redirect_to admin_manual_imports_path(root: params[:root]), alert: error.message
++    end
++
++    def create
++      download = ManualImportService.import!(
++        user: Current.user,
++        root_id: params[:root],
++        relative_path: params[:path],
++        book_type: params[:book_type],
++        **book_selection
++      )
++      redirect_to request_path(download.request), notice: "Import queued for #{download.request.book.display_name}."
++    rescue ManualImportService::Error => error
++      redirect_to new_admin_manual_import_path(root: params[:root], path: params[:path], book_type: params[:book_type]),
++        alert: error.message
++    end
++
++    private
++
++    def prepare_match
++      @book_type = Book.book_types.key?(params[:book_type].to_s) ? params[:book_type].to_s : @entry.book_type.to_s
++      @match_query = params.fetch(:q, @entry.parsed_title).to_s.strip.first(200)
++      @match_page = Integer(params[:page], exception: false).to_i.clamp(1, 100_000)
++      @manual_book = Book.new(title: @entry.parsed_title, author: @entry.parsed_author)
++
++      books = Book.where(book_type: @book_type)
++        .where("file_path IS NULL OR TRIM(file_path) = ''")
++        .where(acquisition_reservation_token: nil)
++        .where.not(id: Request.active.select(:book_id))
++      if @match_query.present?
++        query = "%#{Book.sanitize_sql_like(@match_query)}%"
++        books = books.where("title LIKE :query ESCAPE '\\' OR author LIKE :query ESCAPE '\\'", query: query)
++      end
++      @match_books = books.order(:title, :id)
++        .offset((@match_page - 1) * MATCH_PAGE_SIZE)
++        .limit(MATCH_PAGE_SIZE + 1)
++        .to_a
++    end
++
++    def book_selection
++      if params[:book_id].present?
++        { book_id: params[:book_id] }
++      else
++        fields = params.fetch(:manual_book, {}).permit(:title, :author)
++        { title: fields[:title], author: fields[:author] }
++      end
++    end
++  end
++end
+diff --git a/app/jobs/post_processing_job.rb b/app/jobs/post_processing_job.rb
+index db778824..11895286 100644
+--- a/app/jobs/post_processing_job.rb
++++ b/app/jobs/post_processing_job.rb
+@@ -607,14 +607,14 @@ class PostProcessingJob < ApplicationJob
+     FileCopyService.snapshot_reference_root(root) if root
+   end
+ 
+-  def shared_download_roots(download)
++  def self.shared_download_roots(download_client)
+     roots = [
+       SettingsService.get(:download_local_path, default: "/downloads"),
+       SettingsService.get(:download_remote_path),
+-      download.download_client&.download_path
++      download_client&.download_path
+     ].compact_blank
+ 
+-    categories = category_path_variants(download.download_client&.category)
++    categories = category_path_variants(download_client&.category)
+     return roots if categories.empty?
+ 
+     roots + roots.flat_map { |root| categories.map { |category| File.join(root, category) } }
+@@ -622,13 +622,21 @@ class PostProcessingJob < ApplicationJob
+ 
+   # Deluge normalizes labels to lowercase while other clients preserve the
+   # configured category casing. Include both forms so path checks match disk.
+-  def category_path_variants(category)
++  def self.category_path_variants(category)
+     return [] if category.blank?
+ 
+     value = category.to_s
+     [ value, value.downcase, value.strip, value.strip.downcase ].map(&:presence).compact.uniq
+   end
+ 
++  def shared_download_roots(download)
++    self.class.shared_download_roots(download.download_client)
++  end
++
++  def category_path_variants(category)
++    self.class.category_path_variants(category)
++  end
++
+   def canonical_path(path)
+     expanded = File.expand_path(normalize_path_separators(path))
+     File.realpath(expanded)
+@@ -2292,6 +2300,10 @@ class PostProcessingJob < ApplicationJob
+   # This handles different client configurations (with/without category, with/without
+   # per-client download_path) without requiring a single "correct" configuration.
+   def remap_download_path(path, download)
++    if download.manual_import?
++      return { path: path, authorized_roots: ManualImportService.import_roots(download.download_client) }
++    end
++
+     if path.blank?
+       refreshed = refresh_download_path_from_client(download)
+       path = refreshed.to_s if refreshed.is_a?(String)
+diff --git a/app/models/download.rb b/app/models/download.rb
+index 2e7ebc75..68af9fd0 100644
+--- a/app/models/download.rb
++++ b/app/models/download.rb
+@@ -30,8 +30,14 @@ class Download < ApplicationRecord
+   after_update_commit :broadcast_request_show_refresh_later_if_needed
+   after_destroy_commit :broadcast_request_show_refresh_later
+ 
++  MANUAL_IMPORT_TYPE = "manual_import"
++
+   scope :active, -> { where(status: [ :queued, :downloading ]) }
+ 
++  def manual_import?
++    download_type == MANUAL_IMPORT_TYPE
++  end
++
+   def active?
+     queued? || downloading?
+   end
+diff --git a/app/models/request.rb b/app/models/request.rb
+index d3a65eb8..6259e2cc 100644
+--- a/app/models/request.rb
++++ b/app/models/request.rb
+@@ -29,7 +29,7 @@ class Request < ApplicationRecord
+     direct_content_manifest
+   ].freeze
+ 
+-  CREATED_VIA_VALUES = %w[web api telegram hardcover].freeze
++  CREATED_VIA_VALUES = %w[web api telegram hardcover manual_import].freeze
+   REQUEST_SCOPE_VALUES = %w[single collection].freeze
+   MANUAL_MAGNET_GUID_PREFIX = "manual-magnet"
+   MANUAL_NZB_GUID_PREFIX = "manual-nzb"
+diff --git a/app/services/manual_import_service.rb b/app/services/manual_import_service.rb
+new file mode 100644
+index 00000000..fcc69d49
+--- /dev/null
++++ b/app/services/manual_import_service.rb
+@@ -0,0 +1,246 @@
++# frozen_string_literal: true
++
++require "find"
++
++# Imports a file or folder already in a download folder, chosen by an admin,
++# through the same post-processing as a download Shelfarr started.
++class ManualImportService
++  class Error < StandardError; end
++
++  Root = Data.define(:id, :path, :label, :download_client)
++  Entry = Data.define(:name, :relative_path, :directory, :size_bytes, :modified_at,
++    :book_type, :parsed_title, :parsed_author, :importable, :imported)
++  Listing = Data.define(:root, :relative_path, :parent_relative_path, :entries, :truncated)
++
++  MAX_LISTED_ENTRIES = 500
++  TYPE_SCAN_LIMIT = 200
++
++  class << self
++    def roots
++      seen = {}
++      root_candidates.filter_map do |id, path, label, client|
++        canonical = canonical_directory(path)
++        next unless RemoteResult.succeeded?(canonical) && canonical.present?
++        next if seen[canonical]
++
++        seen[canonical] = true
++        Root.new(id: id, path: canonical, label: label, download_client: client)
++      end
++    end
++
++    # Download roots a manual import may come from; post-processing refuses any
++    # source outside them.
++    def import_roots(download_client)
++      [
++        SettingsService.get(:download_local_path, default: "/downloads"),
++        download_client&.download_path
++      ].compact_blank
++    end
++
++    def find_root!(root_id)
++      roots.find { |root| root.id == root_id.to_s } ||
++        raise(Error, "That download folder is not configured.")
++    end
++
++    def list(root, relative_path = nil)
++      directory = resolve!(root, relative_path, allow_root: true)
++      raise Error, "That path is not a folder." unless File.directory?(directory)
++
++      relative = relative_to(root, directory)
++      paths = Dir.children(directory).reject { |name| name.start_with?(".") }
++        .map { |name| File.join(directory, name) }
++        .sort_by { |path| [ -modified_time(path), File.basename(path).downcase ] }
++      truncated = paths.size > MAX_LISTED_ENTRIES
++      paths = paths.first(MAX_LISTED_ENTRIES)
++      shared = shared_roots(root)
++      imported = imported_paths(paths)
++
++      entries = paths.map { |path| build_entry(root, path, shared, imported) }.grep(Entry)
++
++      parent = relative.present? ? relative_to(root, File.dirname(directory)) : nil
++      Listing.new(root: root, relative_path: relative, parent_relative_path: parent,
++        entries: entries, truncated: truncated)
++    rescue SystemCallError => error
++      raise Error, "Shelfarr cannot read that folder (#{error.class.name.demodulize})."
++    end
++
++    def entry(root, relative_path)
++      path = resolve!(root, relative_path)
++      entry = build_entry(root, path, shared_roots(root), imported_paths([ path ]))
++      raise Error, "That path cannot be imported." unless entry.is_a?(Entry)
++
++      entry
++    rescue SystemCallError => error
++      raise Error, "Shelfarr cannot read that path (#{error.class.name.demodulize})."
++    end
++
++    def import!(user:, root_id:, relative_path:, book_type:, book_id: nil, title: nil, author: nil)
++      root = find_root!(root_id)
++      path = resolve!(root, relative_path)
++      if shared_roots(root).include?(path)
++        raise Error, "Choose a download inside this folder, not a shared download folder."
++      end
++      raise Error, "Choose a format." unless Book.book_types.key?(book_type.to_s)
++
++      download = nil
++      ActiveRecord::Base.transaction do
++        book = select_book!(book_id: book_id, title: title, author: author, book_type: book_type.to_s)
++        request = user.requests.create!(book: book, status: :downloading, created_via: "manual_import")
++        download = request.downloads.create!(
++          name: File.basename(path),
++          status: :completed,
++          progress: 100,
++          download_path: path,
++          download_type: Download::MANUAL_IMPORT_TYPE,
++          download_client: root.download_client,
++          size_bytes: File.file?(path) ? File.size(path) : nil
++        )
++      end
++
++      ActivityTracker.track("download.manually_imported", user: user, trackable: download.request,
++        details: { download_id: download.id, book_id: download.request.book_id })
++      PostProcessingJob.perform_later(download.id)
++      download
++    rescue ActiveRecord::RecordInvalid => error
++      raise Error, error.record.errors.full_messages.to_sentence
++    rescue SystemCallError => error
++      raise Error, "Shelfarr cannot read that path (#{error.class.name.demodulize})."
++    end
++
++    private
++
++    def root_candidates
++      local = [ "local", SettingsService.get(:download_local_path, default: "/downloads"), "Download folder", nil ]
++      clients = DownloadClient.enabled.by_priority.map do |client|
++        [ "client-#{client.id}", client.download_path, client.name, client ]
++      end
++      [ *clients, local ].reject { |candidate| candidate[1].blank? }
++    end
++
++    def select_book!(book_id:, title:, author:, book_type:)
++      book = if book_id.present?
++        Book.lock.find(book_id)
++      else
++        Book.new(title: title.to_s.strip, author: author.to_s.strip.presence, book_type: book_type,
++          content_kind: book_type == "comicbook" ? :graphic : :book)
++      end
++
++      raise Error, "Choose a book with the same format as this import." if book.book_type != book_type
++      if book.persisted? && (book.acquisition_blocked? || book.requests.active.exists?)
++        raise Error, "This book already has a library file or an acquisition in progress. Choose another book."
++      end
++
++      book.save! if book.new_record?
++      book
++    rescue ActiveRecord::RecordNotFound
++      raise Error, "That book is no longer available. Choose another book."
++    end
++
++    def build_entry(root, path, shared, imported)
++      stat = File.stat(path)
++      directory = stat.directory?
++      return unless directory || stat.file?
++
++      book_type = directory ? directory_book_type(path) : file_book_type(path)
++      return if !directory && book_type.nil?
++
++      parsed = FilenameParserService.parse(directory ? "#{File.basename(path)}.dir" : File.basename(path))
++      Entry.new(
++        name: File.basename(path),
++        relative_path: relative_to(root, path),
++        directory: directory,
++        size_bytes: directory ? nil : stat.size,
++        modified_at: stat.mtime,
++        book_type: book_type,
++        parsed_title: parsed.title,
++        parsed_author: parsed.author,
++        importable: book_type.present? && !shared.include?(path),
++        imported: imported.include?(path)
++      )
++    rescue SystemCallError => error
++      RemoteResult::Failed.new(error)
++    end
++
++    def file_book_type(path)
++      extension = File.extname(path).delete_prefix(".").downcase
++      return :comicbook if Upload::COMICBOOK_EXTENSIONS.include?(extension)
++      return :ebook if Upload::EBOOK_EXTENSIONS.include?(extension)
++
++      :audiobook if Upload::AUDIOBOOK_EXTENSIONS.include?(extension)
++    end
++
++    # An audio file anywhere makes a folder an audiobook; archives alone do not.
++    def directory_book_type(path)
++      found = []
++      scanned = 0
++      Find.find(path) do |child|
++        if File.basename(child).start_with?(".") && child != path
++          Find.prune
++          next
++        end
++        next unless File.file?(child)
++
++        scanned += 1
++        extension = File.extname(child).delete_prefix(".").downcase
++        found << :audiobook if AudiobookBundleImportPlanner::KNOWN_AUDIO_EXTENSIONS.include?(extension)
++        found << :comicbook if Upload::COMICBOOK_EXTENSIONS.include?(extension)
++        found << :ebook if Upload::EBOOK_EXTENSIONS.include?(extension)
++        break if found.include?(:audiobook) || scanned >= TYPE_SCAN_LIMIT
++      end
++      [ :audiobook, :comicbook, :ebook ].find { |type| found.include?(type) }
++    end
++
++    def resolve!(root, relative_path, allow_root: false)
++      relative = relative_path.to_s
++      raise Error, "That path is outside the download folder." if relative.start_with?("/") || relative.include?("\0")
++
++      expanded = File.expand_path(relative, root.path)
++      unless expanded == root.path || expanded.start_with?("#{root.path}#{File::SEPARATOR}")
++        raise Error, "That path is outside the download folder."
++      end
++
++      canonical = File.realpath(expanded)
++      inside = canonical.start_with?("#{root.path}#{File::SEPARATOR}")
++      return canonical if inside || (allow_root && canonical == root.path)
++
++      raise Error, "That path is outside the download folder."
++    rescue Errno::ENOENT
++      raise Error, "That path no longer exists."
++    end
++
++    def relative_to(root, path)
++      return "" if path == root.path
++
++      path.delete_prefix("#{root.path}#{File::SEPARATOR}")
++    end
++
++    def shared_roots(root)
++      [ nil, *DownloadClient.enabled.to_a, root.download_client ].uniq
++        .flat_map { |client| PostProcessingJob.shared_download_roots(client) }
++        .map { |path| canonical_directory(path) }
++        .select { |path| RemoteResult.succeeded?(path) && path.present? }
++        .push(root.path)
++        .uniq
++    end
++
++    def modified_time(path)
++      File.lstat(path).mtime.to_f
++    rescue SystemCallError
++      0.0
++    end
++
++    def imported_paths(paths)
++      Download.completed.where(download_path: paths).pluck(:download_path).to_set
++    end
++
++    def canonical_directory(path)
++      expanded = File.expand_path(path.to_s)
++      return unless File.directory?(expanded)
++
++      canonical = File.realpath(expanded)
++      Pathname(canonical).root? ? nil : canonical
++    rescue SystemCallError, ArgumentError => error
++      RemoteResult::Failed.new(error)
++    end
++  end
++end
+diff --git a/app/views/admin/dashboard/index.html.erb b/app/views/admin/dashboard/index.html.erb
+index 1d872aca..cc84cce2 100644
+--- a/app/views/admin/dashboard/index.html.erb
++++ b/app/views/admin/dashboard/index.html.erb
+@@ -133,6 +133,7 @@
+         <%= link_to "Audible Backup (Beta)", admin_owned_library_connections_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
+         <%= link_to "Download Routing", admin_download_routing_rules_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
+         <%= link_to "Manual Uploads", admin_uploads_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
++        <%= link_to "Manual Import", admin_manual_imports_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
+         <%= link_to "Settings", admin_settings_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
+         <%= link_to "Activity Log", admin_activity_logs_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
+         <%= link_to "Back to Dashboard", root_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
+diff --git a/app/views/admin/manual_imports/index.html.erb b/app/views/admin/manual_imports/index.html.erb
+new file mode 100644
+index 00000000..6d795bd6
+--- /dev/null
++++ b/app/views/admin/manual_imports/index.html.erb
+@@ -0,0 +1,104 @@
++<div class="mx-auto max-w-6xl">
++  <div class="mb-6">
++    <h1 class="font-bold text-4xl text-white">Manual Import</h1>
++    <p class="mt-2 text-sm text-gray-400">Import a book that is already in a download folder, such as a torrent added to the download client outside Shelfarr. Choose a file or folder, confirm the book, and Shelfarr imports it like a finished download, using your path templates.</p>
++  </div>
++
++  <div class="mb-6 rounded-lg border <%= @import_mode == "move" ? "border-amber-700 bg-amber-950/40" : "border-gray-800 bg-gray-900" %> p-4 text-sm text-gray-300">
++    Import mode: <strong class="text-white"><%= @import_mode.humanize %></strong>.
++    <% if @import_mode == "move" %>
++      Move takes the files out of the download folder, which stops a torrent from seeding. Use Hardlink or Copy to keep seeding.
++    <% elsif @import_mode == "hardlink" %>
++      The download keeps its files and the library gets a renamed link to them, so torrents keep seeding without using extra space.
++    <% end %>
++    <%= link_to "Change in Settings", admin_settings_path, class: "ml-1 text-indigo-400 hover:text-indigo-300" %>
++  </div>
++
++  <% if @roots.empty? %>
++    <div class="text-center py-12">
++      <p class="text-xl text-gray-400">No download folder found</p>
++      <p class="mt-2 text-gray-500">Set the local download path in Settings or a download path on a download client.</p>
++    </div>
++  <% else %>
++    <% if @roots.size > 1 %>
++      <nav class="mb-4 flex flex-wrap gap-2" aria-label="Download folders">
++        <% @roots.each do |root| %>
++          <%= link_to root.label, admin_manual_imports_path(root: root.id),
++              class: "rounded-md px-3 py-2 text-sm #{root == @root ? "bg-indigo-600 text-white" : "bg-gray-800 text-gray-300 hover:bg-gray-700"}",
++              aria: { current: root == @root ? "page" : nil } %>
++        <% end %>
++      </nav>
++    <% end %>
++
++    <% if @root %>
++      <div class="mb-3 break-all font-mono text-sm text-gray-400">
++        <%= @root.path %><%= "/#{@listing.relative_path}" if @listing&.relative_path.present? %>
++      </div>
++    <% end %>
++
++    <% if @listing %>
++      <% unless @listing.parent_relative_path.nil? %>
++        <%= link_to "Up one folder", admin_manual_imports_path(root: @root.id, path: @listing.parent_relative_path.presence),
++            class: "mb-3 inline-block text-sm text-indigo-400 hover:text-indigo-300" %>
++      <% end %>
++
++      <% if @listing.entries.empty? %>
++        <p class="py-8 text-center text-gray-400">No books or folders here.</p>
++      <% else %>
++        <div class="bg-gray-900 border border-gray-800 overflow-hidden rounded-lg">
++          <table class="min-w-full divide-y divide-gray-800">
++            <thead class="bg-gray-800/50">
++              <tr>
++                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Name</th>
++                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Format</th>
++                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Parsed Info</th>
++                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Actions</th>
++              </tr>
++            </thead>
++            <tbody class="divide-y divide-gray-800">
++              <% @listing.entries.each do |entry| %>
++                <tr class="hover:bg-gray-800/50 transition">
++                  <td class="px-6 py-4">
++                    <div class="break-all text-sm font-medium text-white">
++                      <% if entry.directory %>
++                        <%= link_to "#{entry.name}/", admin_manual_imports_path(root: @root.id, path: entry.relative_path),
++                            class: "text-blue-400 hover:text-blue-300" %>
++                      <% else %>
++                        <%= entry.name %>
++                      <% end %>
++                    </div>
++                    <div class="text-sm text-gray-500">
++                      <%= entry.directory ? "Folder" : number_to_human_size(entry.size_bytes) %>
++                      <% if entry.imported %>
++                        - <span class="text-green-400">Imported before</span>
++                      <% end %>
++                    </div>
++                  </td>
++                  <td class="px-6 py-4 text-sm text-gray-200"><%= entry.book_type ? entry.book_type.to_s.humanize : "-" %></td>
++                  <td class="px-6 py-4">
++                    <% if entry.book_type %>
++                      <div class="text-sm text-white"><%= entry.parsed_title %></div>
++                      <div class="text-sm text-gray-500">by <%= entry.parsed_author || "Unknown" %></div>
++                    <% else %>
++                      <span class="text-gray-500">-</span>
++                    <% end %>
++                  </td>
++                  <td class="px-6 py-4 text-sm">
++                    <% if entry.importable %>
++                      <%= link_to "Import", new_admin_manual_import_path(root: @root.id, path: entry.relative_path),
++                          class: "text-green-400 hover:text-green-300",
++                          aria: { label: "Import #{entry.name}" } %>
++                    <% end %>
++                  </td>
++                </tr>
++              <% end %>
++            </tbody>
++          </table>
++        </div>
++        <% if @listing.truncated %>
++          <p class="mt-3 text-sm text-gray-400">Showing the <%= ManualImportService::MAX_LISTED_ENTRIES %> most recent entries.</p>
++        <% end %>
++      <% end %>
++    <% end %>
++  <% end %>
++</div>
+diff --git a/app/views/admin/manual_imports/new.html.erb b/app/views/admin/manual_imports/new.html.erb
+new file mode 100644
+index 00000000..11c5a971
+--- /dev/null
++++ b/app/views/admin/manual_imports/new.html.erb
+@@ -0,0 +1,92 @@
++<div class="mx-auto max-w-3xl">
++  <%= link_to "Back to Manual Import", admin_manual_imports_path(root: @root.id, path: @parent_path),
++      class: "text-sm text-indigo-400 hover:text-indigo-300" %>
++  <h1 class="mt-3 font-bold text-3xl text-white">Import <%= @entry.name %></h1>
++
++  <dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-2 rounded-lg border border-gray-800 bg-gray-900 p-4 text-sm sm:grid-cols-2">
++    <div>
++      <dt class="text-gray-400">Path</dt>
++      <dd class="break-all font-mono text-gray-200"><%= File.join(@root.path, @entry.relative_path) %></dd>
++    </div>
++    <div>
++      <dt class="text-gray-400">Import mode</dt>
++      <dd class="text-gray-200"><%= @import_mode.humanize %>
++        <% if @import_mode == "move" %>
++          <span class="text-amber-400">(removes the files from the download folder)</span>
++        <% end %>
++      </dd>
++    </div>
++  </dl>
++
++  <section class="mt-6 rounded-lg border border-gray-800 bg-gray-900 p-6" aria-labelledby="format-heading">
++    <h2 id="format-heading" class="text-xl font-semibold text-white">Format</h2>
++    <%= form_with url: new_admin_manual_import_path, method: :get, class: "mt-3 flex flex-wrap items-end gap-2" do |form| %>
++      <%= hidden_field_tag :root, @root.id %>
++      <%= hidden_field_tag :path, @entry.relative_path %>
++      <%= form.label :book_type, "Import as", class: "sr-only" %>
++      <%= form.select :book_type, Book.book_types.keys.map { |type| [ type.humanize, type ] }, { selected: @book_type },
++          class: "rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
++      <%= form.submit "Change format", class: "rounded-md bg-gray-700 px-4 py-2 text-sm font-medium text-white hover:bg-gray-600 cursor-pointer" %>
++    <% end %>
++  </section>
++
++  <section class="mt-6 rounded-lg border border-gray-800 bg-gray-900 p-6" aria-labelledby="match-heading">
++    <h2 id="match-heading" class="text-xl font-semibold text-white">Choose the book</h2>
++    <p class="mt-2 text-sm text-gray-400">Pick a local <%= @book_type.humanize.downcase %> or create one. Shelfarr names the library files from the book's title and author.</p>
++
++    <%= form_with url: new_admin_manual_import_path, method: :get, class: "mt-5" do |form| %>
++      <%= hidden_field_tag :root, @root.id %>
++      <%= hidden_field_tag :path, @entry.relative_path %>
++      <%= hidden_field_tag :book_type, @book_type %>
++      <%= form.label :q, "Search local books by title or author", class: "block text-sm font-medium text-gray-200" %>
++      <div class="mt-2 flex flex-wrap gap-2">
++        <%= form.search_field :q, value: @match_query, maxlength: 200, class: "min-w-0 flex-1 rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
++        <%= form.submit "Search books", class: "rounded-md bg-gray-700 px-4 py-2 text-sm font-medium text-white hover:bg-gray-600 cursor-pointer" %>
++      </div>
++    <% end %>
++    <p class="mt-2 text-xs text-gray-400">Only books in this format with no library file and no request in progress are shown.</p>
++
++    <ul class="mt-3 divide-y divide-gray-800">
++      <% @match_books.first(Admin::ManualImportsController::MATCH_PAGE_SIZE).each do |book| %>
++        <li class="flex flex-wrap items-center justify-between gap-3 py-3">
++          <div class="min-w-0 break-words text-sm text-gray-200"><%= book.display_name %></div>
++          <%= button_to "Import as this book", admin_manual_imports_path,
++              params: { root: @root.id, path: @entry.relative_path, book_type: @book_type, book_id: book.id },
++              class: "rounded-md bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500",
++              aria: { label: "Import as #{book.display_name}" } %>
++        </li>
++      <% end %>
++    </ul>
++    <% if @match_books.empty? %>
++      <p class="mt-3 text-sm text-gray-400">No available books found. Try another search or create a book below.</p>
++    <% end %>
++    <% if @match_page > 1 || @match_books.size > Admin::ManualImportsController::MATCH_PAGE_SIZE %>
++      <nav class="mt-3 flex flex-wrap gap-4 text-sm" aria-label="Local book search pages">
++        <% if @match_page > 1 %>
++          <%= link_to "Previous matches", new_admin_manual_import_path(root: @root.id, path: @entry.relative_path, book_type: @book_type, q: @match_query, page: @match_page - 1), class: "text-indigo-400 hover:text-indigo-300" %>
++        <% end %>
++        <% if @match_books.size > Admin::ManualImportsController::MATCH_PAGE_SIZE %>
++          <%= link_to "Next matches", new_admin_manual_import_path(root: @root.id, path: @entry.relative_path, book_type: @book_type, q: @match_query, page: @match_page + 1), class: "text-indigo-400 hover:text-indigo-300" %>
++        <% end %>
++      </nav>
++    <% end %>
++
++    <details class="mt-5 border-t border-gray-800 pt-5" <%= "open" if @match_books.empty? %>>
++      <summary class="cursor-pointer font-medium text-gray-200">Create a book</summary>
++      <%= form_with scope: :manual_book, url: admin_manual_imports_path, class: "mt-4 space-y-4" do |form| %>
++        <%= hidden_field_tag :root, @root.id %>
++        <%= hidden_field_tag :path, @entry.relative_path %>
++        <%= hidden_field_tag :book_type, @book_type %>
++        <div>
++          <%= form.label :title, "Title", class: "block text-sm font-medium text-gray-200" %>
++          <%= form.text_field :title, value: @manual_book.title, required: true, class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
++        </div>
++        <div>
++          <%= form.label :author, "Author (optional)", class: "block text-sm font-medium text-gray-200" %>
++          <%= form.text_field :author, value: @manual_book.author, class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
++        </div>
++        <%= form.submit "Create book and import", class: "rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 cursor-pointer" %>
++      <% end %>
++    </details>
++  </section>
++</div>
+diff --git a/config/routes.rb b/config/routes.rb
+index 548e25d1..bc6e6aad 100644
+--- a/config/routes.rb
++++ b/config/routes.rb
+@@ -108,6 +108,7 @@ Rails.application.routes.draw do
+     post "check_updates", to: "dashboard#check_updates"
+     post "run_health_check", to: "dashboard#run_health_check"
+     resources :users
++    resources :manual_imports, only: [ :index, :new, :create ]
+     resources :uploads, only: [ :index, :new, :create, :show, :destroy ] do
+       member do
+         post :retry
