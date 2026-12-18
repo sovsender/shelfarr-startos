@@ -34,6 +34,10 @@ Use only sources and content you are authorized to access.
 - Configure other download clients and upstream features in Shelfarr itself. The `NZBGet (StartOS)` client is re-enabled and its connection and import folder are restored on restart; use **Disconnect NZBGet** to stop managing it. Keep package-managed credentials and output paths in the StartOS actions rather than changing them in Shelfarr.
 - Back up your file managers and shared volumes separately: Shelfarr's own backup does not include shared book libraries or downloads.
 
+## Importing books already in your download folder
+
+Shelfarr can import a book it didn't download, such as a torrent you added to qBittorrent yourself. Open **Admin → Manual Import**, pick the file or folder, then choose the matching book or create it. Shelfarr renames it into your library like any other download, using the import mode set in its settings. With **Hardlink**, the torrent keeps seeding from its original files and the book takes no extra space; with **Move**, the files leave the download folder and seeding stops. Hardlinks need the download folder and the output folders on the same volume.
+
 ## Shared volumes
 
 - Each volume you give Shelfarr access to is mounted at `/mnt/volumes/<volume name>`. Changing access restarts Shelfarr.

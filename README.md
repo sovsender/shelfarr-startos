@@ -29,7 +29,7 @@
 
 ## Image and Container Runtime
 
-The unmodified upstream `ghcr.io/pedro-revez-silva/shelfarr` image supports x86_64 and aarch64. `shelfarr-sub` runs the image's entrypoint and default Thruster/Puma server command as PID 1; `SOLID_QUEUE_IN_PUMA=1` keeps the job supervisor with the web service.
+The image is the upstream `ghcr.io/pedro-revez-silva/shelfarr` image with the patches in `patches/` applied (see [Limitations and Differences](#limitations-and-differences)); the `Dockerfile` pins the upstream tag, applies each patch with `patch --fuzz=0`, and rebuilds the stylesheet and boot cache. It supports x86_64 and aarch64. `shelfarr-sub` runs the image's entrypoint and default Thruster/Puma server command as PID 1; `SOLID_QUEUE_IN_PUMA=1` keeps the job supervisor with the web service.
 
 Before opening the listener, the `bootstrap` oneshot runs the upstream entrypoint with `rails db:prepare` and a Rails runner that reconciles the admin, output paths, and managed integrations. It does not write password hashes or encrypted database values directly. The `trust-ca` oneshot installs this StartOS server's root CA for manually configured HTTPS integrations. The `prepare-media` oneshot creates missing output directories for uid/gid 1000. It creates directories on shared volumes as the app user without changing their ownership, including on CIFS mounts. The entrypoint manages the app's own storage ownership using uid/gid 1000.
 
@@ -133,7 +133,8 @@ The package deliberately manages access, storage and local connection details.
 3. The beta Libation/Audible companion is not bundled. Audiobookshelf requires its Service Integrations opt-in and matching shared folders; credentials are provided automatically and libraries are chosen in Shelfarr. Other library platforms remain manually configured.
 4. Provider availability remains external. No downloader, metadata server or challenge-solving browser is bundled.
 5. No riscv64 image is available. Recover from an older backup rather than attempting a database downgrade.
-6. The `NZBGet (StartOS)` client's type, URL, restricted login, cleared API key, import root and enabled state are package-managed. Changing its download root in Shelfarr does not persist; change NZBGet's download location instead. Other client settings remain user-owned.
+6. **Manual Import** (Admin → Manual Import) is added by `patches/0001-manual-import-from-a-download-folder.patch`; upstream Shelfarr has no equivalent. It lists the local download path and each enabled download client's download folder, newest first, and imports a chosen file or folder through upstream post-processing as a completed download with `download_type: manual_import` and a request with `created_via: manual_import`. Path templates and the configured import mode apply, so **Hardlink** keeps a torrent seeding. The chosen path is used as-is, bypassing upstream's download-path guessing. Download roots and category folders cannot be imported, and a book that already has a library file or an active request cannot be chosen. The patch retires when upstream ships an equivalent.
+7. The `NZBGet (StartOS)` client's type, URL, restricted login, cleared API key, import root and enabled state are package-managed. Changing its download root in Shelfarr does not persist; change NZBGet's download location instead. Other client settings remain user-owned.
 
 ## Quick Reference for AI Consumers
 
@@ -141,7 +142,7 @@ This summary lists the package's operating surface without duplicating version p
 
 ```yaml
 package_id: shelfarr
-image: ghcr.io/pedro-revez-silva/shelfarr
+image: ghcr.io/pedro-revez-silva/shelfarr, patched by Dockerfile (patches/)
 architectures: [x86_64, aarch64]
 subcontainers: [shelfarr-sub]
 volumes:

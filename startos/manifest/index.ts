@@ -5,7 +5,7 @@ export const manifest = setupManifest({
   id: 'shelfarr',
   title: 'Shelfarr',
   license: 'GPL-3.0',
-  packageRepo: 'https://github.com/Start9Labs/shelfarr-startos',
+  packageRepo: 'https://github.com/sovsender/shelfarr-startos',
   upstreamRepo: 'https://github.com/Pedro-Revez-Silva/shelfarr',
   marketingUrl: 'https://shelfarr.org/',
   donationUrl: null,
@@ -14,7 +14,7 @@ export const manifest = setupManifest({
   sharedVolumes: true,
   images: {
     shelfarr: {
-      source: { dockerTag: 'ghcr.io/pedro-revez-silva/shelfarr:2026.12.14.1' },
+      source: { dockerBuild: {} },
       arch: ['x86_64', 'aarch64'],
     },
   },
