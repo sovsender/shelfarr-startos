@@ -36,7 +36,7 @@ Use only sources and content you are authorized to access.
 
 ## Importing books already in your download folder
 
-Shelfarr can import a book it didn't download, such as a torrent you added to qBittorrent yourself. Open **Admin → Manual Import**, pick the file or folder, then choose the matching book or create it. Shelfarr renames it into your library like any other download, using the import mode set in its settings. With **Hardlink**, the torrent keeps seeding from its original files and the book takes no extra space; with **Move**, the files leave the download folder and seeding stops. Hardlinks need the download folder and the output folders on the same volume.
+Shelfarr can import a book it didn't download, such as a torrent you added to qBittorrent yourself. Open **Admin → Manual Import**, pick the file or folder, then search for the book and choose it, or create it by hand. A book you requested that Shelfarr couldn't find can be chosen too; the import completes that request. Shelfarr renames it into your library like any other download, using the import mode set in its settings. With **Hardlink**, the torrent keeps seeding from its original files and the book takes no extra space; with **Move**, the files leave the download folder and seeding stops. Hardlinks need the download folder and the output folders on the same volume.
 
 ## Shared volumes
 

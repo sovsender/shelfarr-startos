@@ -1,14 +1,15 @@
 diff --git a/app/controllers/admin/manual_imports_controller.rb b/app/controllers/admin/manual_imports_controller.rb
 new file mode 100644
-index 00000000..8b9619d5
+index 00000000..76b37643
 --- /dev/null
 +++ b/app/controllers/admin/manual_imports_controller.rb
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,95 @@
 +# frozen_string_literal: true
 +
 +module Admin
 +  class ManualImportsController < BaseController
 +    MATCH_PAGE_SIZE = 20
++    METADATA_RESULT_LIMIT = 10
 +
 +    def index
 +      @import_mode = SettingsService.get(:completed_download_import_mode, default: "copy")
@@ -56,14 +57,13 @@ index 00000000..8b9619d5
 +
 +    def prepare_match
 +      @book_type = Book.book_types.key?(params[:book_type].to_s) ? params[:book_type].to_s : @entry.book_type.to_s
-+      @match_query = params.fetch(:q, @entry.parsed_title).to_s.strip.first(200)
++      @match_query = params.fetch(:q, ManualImportService.search_query_for(@entry)).to_s.strip.first(200)
 +      @match_page = Integer(params[:page], exception: false).to_i.clamp(1, 100_000)
-+      @manual_book = Book.new(title: @entry.parsed_title, author: @entry.parsed_author)
++      @manual_book = Book.new(title: ManualImportService.search_query_for(@entry).presence || @entry.parsed_title,
++        author: @entry.parsed_author)
++      @metadata_results = metadata_results
 +
-+      books = Book.where(book_type: @book_type)
-+        .where("file_path IS NULL OR TRIM(file_path) = ''")
-+        .where(acquisition_reservation_token: nil)
-+        .where.not(id: Request.active.select(:book_id))
++      books = ManualImportService.available_books(@book_type)
 +      if @match_query.present?
 +        query = "%#{Book.sanitize_sql_like(@match_query)}%"
 +        books = books.where("title LIKE :query ESCAPE '\\' OR author LIKE :query ESCAPE '\\'", query: query)
@@ -72,11 +72,26 @@ index 00000000..8b9619d5
 +        .offset((@match_page - 1) * MATCH_PAGE_SIZE)
 +        .limit(MATCH_PAGE_SIZE + 1)
 +        .to_a
++      @open_request_book_ids = ManualImportService.open_request_book_ids(@match_books.map(&:id))
++    end
++
++    def metadata_results
++      return [] if @match_query.blank?
++
++      MetadataService.search(@match_query, limit: METADATA_RESULT_LIMIT,
++        content_kind: ManualImportService.content_kind_for(@book_type)).first(METADATA_RESULT_LIMIT)
++    rescue HardcoverClient::Error, GoogleBooksClient::Error, OpenLibraryClient::Error, ComicVineClient::Error,
++      MetadataService::Error => error
++      Rails.logger.warn("[ManualImport] Metadata search failed: #{error.message}")
++      RemoteResult::Failed.new(error)
 +    end
 +
 +    def book_selection
 +      if params[:book_id].present?
 +        { book_id: params[:book_id] }
++      elsif params[:work_id].present?
++        { work_id: params[:work_id],
++          metadata: params.fetch(:metadata, {}).permit(*ManualImportService::METADATA_FIELDS).to_h }
 +      else
 +        fields = params.fetch(:manual_book, {}).permit(:title, :author)
 +        { title: fields[:title], author: fields[:author] }
@@ -174,10 +189,10 @@ index d3a65eb8..6259e2cc 100644
    MANUAL_NZB_GUID_PREFIX = "manual-nzb"
 diff --git a/app/services/manual_import_service.rb b/app/services/manual_import_service.rb
 new file mode 100644
-index 00000000..fcc69d49
+index 00000000..fcf6f638
 --- /dev/null
 +++ b/app/services/manual_import_service.rb
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,306 @@
 +# frozen_string_literal: true
 +
 +require "find"
@@ -194,6 +209,12 @@ index 00000000..fcc69d49
 +
 +  MAX_LISTED_ENTRIES = 500
 +  TYPE_SCAN_LIMIT = 200
++  # A request in one of these states has no download in flight, so a manual
++  # import takes it over instead of creating a second request for the book.
++  TAKEOVER_STATUSES = %w[pending searching not_found failed awaiting_purchase].freeze
++  BUSY_STATUSES = %w[downloading processing].freeze
++  METADATA_SOURCES = %w[hardcover google_books openlibrary comic_vine].freeze
++  METADATA_FIELDS = %i[title author cover_url year description series series_position].freeze
 +
 +  class << self
 +    def roots
@@ -254,7 +275,30 @@ index 00000000..fcc69d49
 +      raise Error, "Shelfarr cannot read that path (#{error.class.name.demodulize})."
 +    end
 +
-+    def import!(user:, root_id:, relative_path:, book_type:, book_id: nil, title: nil, author: nil)
++    # Books an import may be matched to: same format, no library file or
++    # reservation, and no download in flight.
++    def available_books(book_type)
++      Book.where(book_type: book_type)
++        .where("file_path IS NULL OR TRIM(file_path) = ''")
++        .where(acquisition_reservation_token: nil)
++        .where.not(id: Request.where(status: BUSY_STATUSES).select(:book_id))
++    end
++
++    def open_request_book_ids(book_ids)
++      Request.where(book_id: book_ids, status: TAKEOVER_STATUSES).distinct.pluck(:book_id).to_set
++    end
++
++    def content_kind_for(book_type)
++      book_type.to_s == "comicbook" ? ContentKinds::GRAPHIC : ContentKinds::BOOK
++    end
++
++    # A release name's bracketed tags, such as "(LibriVox)" or "[64kbps]",
++    # make a poor search query.
++    def search_query_for(entry)
++      entry.parsed_title.to_s.gsub(/[\(\[\{][^\)\]\}]*[\)\]\}]/, " ").squish
++    end
++
++    def import!(user:, root_id:, relative_path:, book_type:, book_id: nil, work_id: nil, metadata: {}, title: nil, author: nil)
 +      root = find_root!(root_id)
 +      path = resolve!(root, relative_path)
 +      if shared_roots(root).include?(path)
@@ -264,8 +308,10 @@ index 00000000..fcc69d49
 +
 +      download = nil
 +      ActiveRecord::Base.transaction do
-+        book = select_book!(book_id: book_id, title: title, author: author, book_type: book_type.to_s)
-+        request = user.requests.create!(book: book, status: :downloading, created_via: "manual_import")
++        book = select_book!(book_id: book_id, work_id: work_id, metadata: metadata, title: title, author: author,
++          book_type: book_type.to_s)
++        request = take_over_request(book) ||
++          user.requests.create!(book: book, status: :downloading, created_via: "manual_import")
 +        download = request.downloads.create!(
 +          name: File.basename(path),
 +          status: :completed,
@@ -297,23 +343,52 @@ index 00000000..fcc69d49
 +      [ *clients, local ].reject { |candidate| candidate[1].blank? }
 +    end
 +
-+    def select_book!(book_id:, title:, author:, book_type:)
-+      book = if book_id.present?
-+        Book.lock.find(book_id)
++    def select_book!(book_id:, work_id:, metadata:, title:, author:, book_type:)
++      if book_id.present?
++        book = Book.lock.find(book_id)
++      elsif work_id.present?
++        book = book_for_work_id(work_id, book_type)
 +      else
-+        Book.new(title: title.to_s.strip, author: author.to_s.strip.presence, book_type: book_type,
-+          content_kind: book_type == "comicbook" ? :graphic : :book)
++        book = Book.new(title: title.to_s.strip, author: author.to_s.strip.presence, book_type: book_type,
++          content_kind: content_kind_for(book_type))
 +      end
 +
 +      raise Error, "Choose a book with the same format as this import." if book.book_type != book_type
-+      if book.persisted? && (book.acquisition_blocked? || book.requests.active.exists?)
-+        raise Error, "This book already has a library file or an acquisition in progress. Choose another book."
++      if book.persisted? && (book.acquisition_blocked? || book.requests.where(status: BUSY_STATUSES).exists?)
++        raise Error, "This book already has a library file or a download in progress. Choose another book."
 +      end
 +
++      if work_id.present? && book_id.blank?
++        fallback = metadata.to_h.symbolize_keys.slice(*METADATA_FIELDS).transform_values { |value| value.to_s.strip }
++        raise Error, "That search result has no title." if book.new_record? && fallback[:title].blank?
++
++        BookMetadataBackfillService.apply!(book, work_id: work_id, source_work_ids: [ work_id ],
++          fallback_attrs: fallback.merge(content_kind: content_kind_for(book_type)), lookup_details: false, metadata: {})
++      end
 +      book.save! if book.new_record?
 +      book
 +    rescue ActiveRecord::RecordNotFound
 +      raise Error, "That book is no longer available. Choose another book."
++    end
++
++    def book_for_work_id(work_id, book_type)
++      source, source_id = Book.parse_work_id(work_id.to_s)
++      raise Error, "Choose a search result." unless METADATA_SOURCES.include?(source) && source_id.present?
++
++      book = Book.find_or_initialize_by_work_id(work_id.to_s, book_type: book_type)
++      book.lock! if book.persisted?
++      book
++    end
++
++    # The newest request for this book with nothing in flight becomes the
++    # import's request, so whoever asked for the book sees it complete.
++    def take_over_request(book)
++      request = book.requests.where(status: TAKEOVER_STATUSES).order(created_at: :desc, id: :desc).lock.first
++      return unless request
++
++      request.update!(status: :downloading, attention_needed: false, issue_description: nil,
++        next_retry_at: nil, completed_at: nil)
++      request
 +    end
 +
 +    def build_entry(root, path, shared, imported)
@@ -438,13 +513,13 @@ index 1d872aca..cc84cce2 100644
          <%= link_to "Back to Dashboard", root_path, class: "block px-4 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-300" %>
 diff --git a/app/views/admin/manual_imports/index.html.erb b/app/views/admin/manual_imports/index.html.erb
 new file mode 100644
-index 00000000..6d795bd6
+index 00000000..43ab79f5
 --- /dev/null
 +++ b/app/views/admin/manual_imports/index.html.erb
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,89 @@
 +<div class="mx-auto max-w-6xl">
 +  <div class="mb-6">
-+    <h1 class="font-bold text-4xl text-white">Manual Import</h1>
++    <h1 class="font-bold text-2xl text-white sm:text-4xl">Manual Import</h1>
 +    <p class="mt-2 text-sm text-gray-400">Import a book that is already in a download folder, such as a torrent added to the download client outside Shelfarr. Choose a file or folder, confirm the book, and Shelfarr imports it like a finished download, using your path templates.</p>
 +  </div>
 +
@@ -465,10 +540,10 @@ index 00000000..6d795bd6
 +    </div>
 +  <% else %>
 +    <% if @roots.size > 1 %>
-+      <nav class="mb-4 flex flex-wrap gap-2" aria-label="Download folders">
++      <nav class="-mx-1 mb-4 flex gap-2 overflow-x-auto px-1 pb-1" aria-label="Download folders">
 +        <% @roots.each do |root| %>
 +          <%= link_to root.label, admin_manual_imports_path(root: root.id),
-+              class: "rounded-md px-3 py-2 text-sm #{root == @root ? "bg-indigo-600 text-white" : "bg-gray-800 text-gray-300 hover:bg-gray-700"}",
++              class: "flex-none whitespace-nowrap rounded-md px-3 py-2 text-sm #{root == @root ? "bg-indigo-600 text-white" : "bg-gray-800 text-gray-300 hover:bg-gray-700"}",
 +              aria: { current: root == @root ? "page" : nil } %>
 +        <% end %>
 +      </nav>
@@ -483,62 +558,47 @@ index 00000000..6d795bd6
 +    <% if @listing %>
 +      <% unless @listing.parent_relative_path.nil? %>
 +        <%= link_to "Up one folder", admin_manual_imports_path(root: @root.id, path: @listing.parent_relative_path.presence),
-+            class: "mb-3 inline-block text-sm text-indigo-400 hover:text-indigo-300" %>
++            class: "mb-3 inline-block py-1 text-sm text-indigo-400 hover:text-indigo-300" %>
 +      <% end %>
 +
 +      <% if @listing.entries.empty? %>
 +        <p class="py-8 text-center text-gray-400">No books or folders here.</p>
 +      <% else %>
-+        <div class="bg-gray-900 border border-gray-800 overflow-hidden rounded-lg">
-+          <table class="min-w-full divide-y divide-gray-800">
-+            <thead class="bg-gray-800/50">
-+              <tr>
-+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Name</th>
-+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Format</th>
-+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Parsed Info</th>
-+                <th class="px-6 py-3 text-left text-xs font-medium text-gray-400 uppercase">Actions</th>
-+              </tr>
-+            </thead>
-+            <tbody class="divide-y divide-gray-800">
-+              <% @listing.entries.each do |entry| %>
-+                <tr class="hover:bg-gray-800/50 transition">
-+                  <td class="px-6 py-4">
-+                    <div class="break-all text-sm font-medium text-white">
-+                      <% if entry.directory %>
-+                        <%= link_to "#{entry.name}/", admin_manual_imports_path(root: @root.id, path: entry.relative_path),
-+                            class: "text-blue-400 hover:text-blue-300" %>
-+                      <% else %>
-+                        <%= entry.name %>
-+                      <% end %>
-+                    </div>
-+                    <div class="text-sm text-gray-500">
-+                      <%= entry.directory ? "Folder" : number_to_human_size(entry.size_bytes) %>
-+                      <% if entry.imported %>
-+                        - <span class="text-green-400">Imported before</span>
-+                      <% end %>
-+                    </div>
-+                  </td>
-+                  <td class="px-6 py-4 text-sm text-gray-200"><%= entry.book_type ? entry.book_type.to_s.humanize : "-" %></td>
-+                  <td class="px-6 py-4">
-+                    <% if entry.book_type %>
-+                      <div class="text-sm text-white"><%= entry.parsed_title %></div>
-+                      <div class="text-sm text-gray-500">by <%= entry.parsed_author || "Unknown" %></div>
-+                    <% else %>
-+                      <span class="text-gray-500">-</span>
-+                    <% end %>
-+                  </td>
-+                  <td class="px-6 py-4 text-sm">
-+                    <% if entry.importable %>
-+                      <%= link_to "Import", new_admin_manual_import_path(root: @root.id, path: entry.relative_path),
-+                          class: "text-green-400 hover:text-green-300",
-+                          aria: { label: "Import #{entry.name}" } %>
-+                    <% end %>
-+                  </td>
-+                </tr>
++        <ul class="divide-y divide-gray-800 overflow-hidden rounded-lg border border-gray-800 bg-gray-900">
++          <% @listing.entries.each do |entry| %>
++            <li class="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:gap-4 sm:px-6">
++              <div class="min-w-0 flex-1">
++                <div class="break-all text-sm font-medium text-white">
++                  <% if entry.directory %>
++                    <%= link_to "#{entry.name}/", admin_manual_imports_path(root: @root.id, path: entry.relative_path),
++                        class: "text-blue-400 hover:text-blue-300" %>
++                  <% else %>
++                    <%= entry.name %>
++                  <% end %>
++                </div>
++                <div class="mt-1 flex flex-wrap gap-x-2 text-xs text-gray-400">
++                  <span><%= entry.directory ? "Folder" : number_to_human_size(entry.size_bytes) %></span>
++                  <% if entry.book_type %>
++                    <span>· <%= entry.book_type.to_s.humanize %></span>
++                  <% end %>
++                  <% if entry.imported %>
++                    <span class="text-green-400">· Imported before</span>
++                  <% end %>
++                </div>
++                <% if entry.book_type %>
++                  <div class="mt-1 break-words text-sm text-gray-300">
++                    <%= entry.parsed_title %> <span class="text-gray-500">by <%= entry.parsed_author || "Unknown" %></span>
++                  </div>
++                <% end %>
++              </div>
++              <% if entry.importable %>
++                <%= link_to "Import", new_admin_manual_import_path(root: @root.id, path: entry.relative_path),
++                    class: "block w-full rounded-md bg-indigo-600 px-4 py-2 text-center text-sm font-medium text-white hover:bg-indigo-500 sm:w-auto sm:flex-none",
++                    aria: { label: "Import #{entry.name}" } %>
 +              <% end %>
-+            </tbody>
-+          </table>
-+        </div>
++            </li>
++          <% end %>
++        </ul>
 +        <% if @listing.truncated %>
 +          <p class="mt-3 text-sm text-gray-400">Showing the <%= ManualImportService::MAX_LISTED_ENTRIES %> most recent entries.</p>
 +        <% end %>
@@ -548,17 +608,19 @@ index 00000000..6d795bd6
 +</div>
 diff --git a/app/views/admin/manual_imports/new.html.erb b/app/views/admin/manual_imports/new.html.erb
 new file mode 100644
-index 00000000..11c5a971
+index 00000000..bd33dd84
 --- /dev/null
 +++ b/app/views/admin/manual_imports/new.html.erb
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,131 @@
++<% import_params = { root: @root.id, path: @entry.relative_path, book_type: @book_type } %>
++<% button_class = "block w-full rounded-md bg-indigo-600 px-4 py-2 text-center text-sm font-medium text-white hover:bg-indigo-500 sm:w-auto" %>
 +<div class="mx-auto max-w-3xl">
 +  <%= link_to "Back to Manual Import", admin_manual_imports_path(root: @root.id, path: @parent_path),
-+      class: "text-sm text-indigo-400 hover:text-indigo-300" %>
-+  <h1 class="mt-3 font-bold text-3xl text-white">Import <%= @entry.name %></h1>
++      class: "inline-block py-1 text-sm text-indigo-400 hover:text-indigo-300" %>
++  <h1 class="mt-2 break-words font-bold text-2xl text-white sm:text-3xl">Import <%= @entry.name %></h1>
 +
-+  <dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-2 rounded-lg border border-gray-800 bg-gray-900 p-4 text-sm sm:grid-cols-2">
-+    <div>
++  <dl class="mt-4 grid grid-cols-1 gap-x-6 gap-y-3 rounded-lg border border-gray-800 bg-gray-900 p-4 text-sm sm:grid-cols-2">
++    <div class="min-w-0">
 +      <dt class="text-gray-400">Path</dt>
 +      <dd class="break-all font-mono text-gray-200"><%= File.join(@root.path, @entry.relative_path) %></dd>
 +    </div>
@@ -572,74 +634,111 @@ index 00000000..11c5a971
 +    </div>
 +  </dl>
 +
-+  <section class="mt-6 rounded-lg border border-gray-800 bg-gray-900 p-6" aria-labelledby="format-heading">
-+    <h2 id="format-heading" class="text-xl font-semibold text-white">Format</h2>
-+    <%= form_with url: new_admin_manual_import_path, method: :get, class: "mt-3 flex flex-wrap items-end gap-2" do |form| %>
-+      <%= hidden_field_tag :root, @root.id %>
-+      <%= hidden_field_tag :path, @entry.relative_path %>
-+      <%= form.label :book_type, "Import as", class: "sr-only" %>
-+      <%= form.select :book_type, Book.book_types.keys.map { |type| [ type.humanize, type ] }, { selected: @book_type },
-+          class: "rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
-+      <%= form.submit "Change format", class: "rounded-md bg-gray-700 px-4 py-2 text-sm font-medium text-white hover:bg-gray-600 cursor-pointer" %>
-+    <% end %>
-+  </section>
-+
-+  <section class="mt-6 rounded-lg border border-gray-800 bg-gray-900 p-6" aria-labelledby="match-heading">
++  <section class="mt-4 rounded-lg border border-gray-800 bg-gray-900 p-4 sm:p-6" aria-labelledby="match-heading">
 +    <h2 id="match-heading" class="text-xl font-semibold text-white">Choose the book</h2>
-+    <p class="mt-2 text-sm text-gray-400">Pick a local <%= @book_type.humanize.downcase %> or create one. Shelfarr names the library files from the book's title and author.</p>
++    <p class="mt-1 text-sm text-gray-400">Shelfarr names the library files from the book's title and author.</p>
 +
-+    <%= form_with url: new_admin_manual_import_path, method: :get, class: "mt-5" do |form| %>
++    <%= form_with url: new_admin_manual_import_path, method: :get, class: "mt-4 space-y-3" do |form| %>
 +      <%= hidden_field_tag :root, @root.id %>
 +      <%= hidden_field_tag :path, @entry.relative_path %>
-+      <%= hidden_field_tag :book_type, @book_type %>
-+      <%= form.label :q, "Search local books by title or author", class: "block text-sm font-medium text-gray-200" %>
-+      <div class="mt-2 flex flex-wrap gap-2">
-+        <%= form.search_field :q, value: @match_query, maxlength: 200, class: "min-w-0 flex-1 rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
-+        <%= form.submit "Search books", class: "rounded-md bg-gray-700 px-4 py-2 text-sm font-medium text-white hover:bg-gray-600 cursor-pointer" %>
++      <div class="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto]">
++        <div class="min-w-0">
++          <%= form.label :q, "Title or author", class: "block text-sm font-medium text-gray-200" %>
++          <%= form.search_field :q, value: @match_query, maxlength: 200,
++              class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-base text-white" %>
++        </div>
++        <div>
++          <%= form.label :book_type, "Format", class: "block text-sm font-medium text-gray-200" %>
++          <%= form.select :book_type, Book.book_types.keys.map { |type| [ type.humanize, type ] }, { selected: @book_type },
++              class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-base text-white" %>
++        </div>
 +      </div>
++      <%= form.submit "Search", class: "block w-full rounded-md bg-gray-700 px-4 py-2 text-sm font-medium text-white hover:bg-gray-600 cursor-pointer sm:w-auto" %>
 +    <% end %>
-+    <p class="mt-2 text-xs text-gray-400">Only books in this format with no library file and no request in progress are shown.</p>
 +
-+    <ul class="mt-3 divide-y divide-gray-800">
-+      <% @match_books.first(Admin::ManualImportsController::MATCH_PAGE_SIZE).each do |book| %>
-+        <li class="flex flex-wrap items-center justify-between gap-3 py-3">
-+          <div class="min-w-0 break-words text-sm text-gray-200"><%= book.display_name %></div>
-+          <%= button_to "Import as this book", admin_manual_imports_path,
-+              params: { root: @root.id, path: @entry.relative_path, book_type: @book_type, book_id: book.id },
-+              class: "rounded-md bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-500",
-+              aria: { label: "Import as #{book.display_name}" } %>
-+        </li>
-+      <% end %>
-+    </ul>
-+    <% if @match_books.empty? %>
-+      <p class="mt-3 text-sm text-gray-400">No available books found. Try another search or create a book below.</p>
++    <h3 class="mt-6 text-sm font-semibold uppercase tracking-wide text-gray-400">Search results</h3>
++    <% if !RemoteResult.succeeded?(@metadata_results) %>
++      <p class="mt-2 text-sm text-amber-400">Book search failed. Try again, pick a book already in Shelfarr, or create one below.</p>
++    <% elsif @metadata_results.empty? %>
++      <p class="mt-2 text-sm text-gray-400"><%= @match_query.present? ? "No results. Try a shorter title or the author's name." : "Enter a title or author to search." %></p>
++    <% else %>
++      <ul class="mt-2 divide-y divide-gray-800">
++        <% @metadata_results.each do |result| %>
++          <li class="flex flex-col gap-3 py-3 sm:flex-row sm:items-center">
++            <div class="flex min-w-0 flex-1 items-start gap-3">
++              <% if result.cover_url.present? %>
++                <img src="<%= result.cover_url %>" alt="" loading="lazy" class="h-16 w-11 flex-none rounded bg-gray-800 object-cover">
++              <% else %>
++                <div class="h-16 w-11 flex-none rounded bg-gray-800" aria-hidden="true"></div>
++              <% end %>
++              <div class="min-w-0 break-words text-sm">
++                <div class="font-medium text-white"><%= result.title %></div>
++                <div class="text-gray-400">
++                  <%= result.author.presence || "Unknown author" %><%= " · #{result.year}" if result.year.present? %>
++                </div>
++                <div class="text-xs text-gray-500"><%= result.source_name %></div>
++              </div>
++            </div>
++            <%= button_to "Import as this book", admin_manual_imports_path,
++                params: import_params.merge(work_id: result.work_id,
++                  metadata: { title: result.title, author: result.author, cover_url: result.cover_url, year: result.year,
++                    description: result.description, series: result.series_name, series_position: result.series_position }.compact),
++                form_class: "sm:flex-none", class: button_class,
++                aria: { label: "Import as #{result.title}" } %>
++          </li>
++        <% end %>
++      </ul>
++    <% end %>
++
++    <h3 class="mt-6 text-sm font-semibold uppercase tracking-wide text-gray-400">Already in Shelfarr</h3>
++    <p class="mt-1 text-xs text-gray-400">Books in this format with no library file and nothing downloading. If a book has an open request, the import completes it.</p>
++    <% visible_books = @match_books.first(Admin::ManualImportsController::MATCH_PAGE_SIZE) %>
++    <% if visible_books.empty? %>
++      <p class="mt-2 text-sm text-gray-400">No matching books.</p>
++    <% else %>
++      <ul class="mt-2 divide-y divide-gray-800">
++        <% visible_books.each do |book| %>
++          <li class="flex flex-col gap-3 py-3 sm:flex-row sm:items-center">
++            <div class="min-w-0 flex-1 break-words text-sm text-gray-200">
++              <%= book.display_name %>
++              <% if @open_request_book_ids.include?(book.id) %>
++                <span class="ml-1 whitespace-nowrap rounded bg-indigo-950 px-2 py-0.5 text-xs text-indigo-300">Open request</span>
++              <% end %>
++            </div>
++            <%= button_to "Import as this book", admin_manual_imports_path,
++                params: import_params.merge(book_id: book.id),
++                form_class: "sm:flex-none", class: button_class,
++                aria: { label: "Import as #{book.display_name}" } %>
++          </li>
++        <% end %>
++      </ul>
 +    <% end %>
 +    <% if @match_page > 1 || @match_books.size > Admin::ManualImportsController::MATCH_PAGE_SIZE %>
-+      <nav class="mt-3 flex flex-wrap gap-4 text-sm" aria-label="Local book search pages">
++      <nav class="mt-3 flex flex-wrap gap-4 text-sm" aria-label="Book pages">
 +        <% if @match_page > 1 %>
-+          <%= link_to "Previous matches", new_admin_manual_import_path(root: @root.id, path: @entry.relative_path, book_type: @book_type, q: @match_query, page: @match_page - 1), class: "text-indigo-400 hover:text-indigo-300" %>
++          <%= link_to "Previous books", new_admin_manual_import_path(**import_params, q: @match_query, page: @match_page - 1), class: "py-1 text-indigo-400 hover:text-indigo-300" %>
 +        <% end %>
 +        <% if @match_books.size > Admin::ManualImportsController::MATCH_PAGE_SIZE %>
-+          <%= link_to "Next matches", new_admin_manual_import_path(root: @root.id, path: @entry.relative_path, book_type: @book_type, q: @match_query, page: @match_page + 1), class: "text-indigo-400 hover:text-indigo-300" %>
++          <%= link_to "More books", new_admin_manual_import_path(**import_params, q: @match_query, page: @match_page + 1), class: "py-1 text-indigo-400 hover:text-indigo-300" %>
 +        <% end %>
 +      </nav>
 +    <% end %>
 +
-+    <details class="mt-5 border-t border-gray-800 pt-5" <%= "open" if @match_books.empty? %>>
-+      <summary class="cursor-pointer font-medium text-gray-200">Create a book</summary>
++    <details class="mt-6 border-t border-gray-800 pt-5">
++      <summary class="cursor-pointer py-1 font-medium text-gray-200">Create a book by hand</summary>
 +      <%= form_with scope: :manual_book, url: admin_manual_imports_path, class: "mt-4 space-y-4" do |form| %>
 +        <%= hidden_field_tag :root, @root.id %>
 +        <%= hidden_field_tag :path, @entry.relative_path %>
 +        <%= hidden_field_tag :book_type, @book_type %>
 +        <div>
 +          <%= form.label :title, "Title", class: "block text-sm font-medium text-gray-200" %>
-+          <%= form.text_field :title, value: @manual_book.title, required: true, class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
++          <%= form.text_field :title, value: @manual_book.title, required: true, class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-base text-white" %>
 +        </div>
 +        <div>
 +          <%= form.label :author, "Author (optional)", class: "block text-sm font-medium text-gray-200" %>
-+          <%= form.text_field :author, value: @manual_book.author, class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-white" %>
++          <%= form.text_field :author, value: @manual_book.author, class: "mt-1 block w-full rounded-md border border-gray-700 bg-gray-800 px-3 py-2 text-base text-white" %>
 +        </div>
-+        <%= form.submit "Create book and import", class: "rounded-md bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 cursor-pointer" %>
++        <%= form.submit "Create book and import", class: "#{button_class} cursor-pointer" %>
 +      <% end %>
 +    </details>
 +  </section>
